@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.1
+
+- Avoid copying null-terminated public key paths before opening files.
+
 ## 1.0.0
 
 - Add public-key verification for RSA PKCS#1 v1.5, RSA-PSS, ECDSA and Ed25519.
