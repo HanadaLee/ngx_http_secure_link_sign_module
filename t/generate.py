@@ -100,6 +100,8 @@ def main(root):
     location('/inline', f'secure_link_sign_public_key "data:{pem}";')
     location('/data', 'secure_link_sign_public_key data:$test_pem;')
     location('/file', 'secure_link_sign_public_key $test_file;')
+    location('/absolute', 'secure_link_sign_public_key %%TESTDIR%%/$test_file;')
+    case('absolute variable key path', '/absolute', b64)
     location('/key-switch', 'secure_link_sign_public_key $selected_key;')
     for path in ['/inline', '/data', '/file', '/key-switch']:
         case('public key source ' + path, path, b64)

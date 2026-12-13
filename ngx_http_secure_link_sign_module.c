@@ -333,6 +333,9 @@ ngx_http_secure_link_sign_variable(ngx_http_request_t *r,
             return NGX_ERROR;
         }
 
+        /* The compiled value includes the terminating null character. */
+        value.len--;
+
         pkey = ngx_http_secure_link_sign_read_key(r->pool,
                                   (ngx_str_t *) &ngx_cycle->conf_prefix,
                                   &value, &err);
@@ -966,7 +969,6 @@ static EVP_PKEY *
 ngx_http_secure_link_sign_read_key(ngx_pool_t *pool, ngx_str_t *prefix,
     ngx_str_t *value, char **err)
 {
-    u_char    *p;
     BIO       *bio;
     EVP_PKEY  *key;
     ngx_str_t  path;
@@ -991,14 +993,7 @@ ngx_http_secure_link_sign_read_key(ngx_pool_t *pool, ngx_str_t *prefix,
             return NULL;
         }
 
-        p = ngx_pnalloc(pool, path.len + 1);
-        if (p == NULL) {
-            return NULL;
-        }
-
-        ngx_memcpy(p, path.data, path.len);
-        p[path.len] = '\0';
-        bio = BIO_new_file((char *) p, "r");
+        bio = BIO_new_file((char *) path.data, "r");
     }
 
     if (bio == NULL) {
@@ -1097,6 +1092,7 @@ ngx_http_secure_link_sign_public_key(ngx_conf_t *cf, ngx_command_t *cmd,
     ccv.cf = cf;
     ccv.value = &value[1];
     ccv.complex_value = &key->value;
+    ccv.zero = 1;
 
     if (ngx_http_compile_complex_value(&ccv) != NGX_OK) {
         return NGX_CONF_ERROR;
