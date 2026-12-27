@@ -115,7 +115,28 @@ secure_link_sign_public_key data:$public_key;
 secure_link_sign_public_key $public_key_file;
 ```
 
-Constant keys are parsed when loading the configuration. Variable keys are evaluated and parsed on each verification. Select keys from trusted configuration; a request-supplied key ID may select a trusted key, but a request-supplied public key must not establish trust.
+Constant keys are parsed when loading the configuration. Variable keys are evaluated on each verification and parsed on a cache miss or when caching is disabled. Select keys from trusted configuration; a request-supplied key ID may select a trusted key, but a request-supplied public key must not establish trust.
+
+### secure_link_sign_public_key_cache
+
+| | |
+|---|---|
+| Syntax | `secure_link_sign_public_key_cache off \| max=N [inactive=time] [valid=time];` |
+| Default | `secure_link_sign_public_key_cache off;` |
+| Context | `http`, `server`, `location`, `when` |
+
+Caches parsed public keys for variable file paths and `data:` values. Each worker keeps a separate cache keyed by the complete evaluated value. Locations that inherit the directive share the same cache within a worker.
+
+- `max` sets the maximum number of entries. When full, the cache evicts the least recently used entry.
+- `inactive` defaults to `10s`. Idle entries expire on access or during insertion.
+- `valid` defaults to `60s`. After this interval, the next lookup reads and parses the file again. A read or parse failure makes verification fail. A changed `data:` value selects a different entry immediately.
+
+Configuration reloads start new workers with empty caches. Constant keys are independent of this cache.
+
+```nginx
+secure_link_sign_public_key $public_key_file;
+secure_link_sign_public_key_cache max=100 inactive=20s valid=1m;
+```
 
 ### secure_link_sign_message
 

@@ -64,12 +64,33 @@ typedef struct {
 
 
 typedef struct {
+    ngx_str_node_t                           id;
+    ngx_queue_t                              queue;
+    EVP_PKEY                                *pkey;
+    time_t                                   created;
+    time_t                                   accessed;
+} ngx_http_secure_link_sign_node_t;
+
+
+typedef struct {
+    ngx_rbtree_t                             rbtree;
+    ngx_rbtree_node_t                        sentinel;
+    ngx_queue_t                              expire_queue;
+    ngx_uint_t                               current;
+    ngx_uint_t                               max;
+    time_t                                   inactive;
+    time_t                                   valid;
+} ngx_http_secure_link_sign_cache_t;
+
+
+typedef struct {
 #if (NGX_EXPR)
     ngx_array_t                             *enable;
     ngx_array_t                             *time;
     ngx_array_t                             *token;
     ngx_array_t                             *message;
     ngx_array_t                             *public_key;
+    ngx_array_t                             *cache;
     ngx_array_t                             *algorithm;
 #else
     ngx_flag_t                               enable;
@@ -77,6 +98,7 @@ typedef struct {
     ngx_http_secure_link_sign_token_conf_t  *token;
     ngx_http_complex_value_t                *message;
     ngx_http_secure_link_sign_key_t         *public_key;
+    ngx_http_secure_link_sign_cache_t       *cache;
     ngx_http_secure_link_sign_algorithm_t   *algorithm;
 #endif
 } ngx_http_secure_link_sign_conf_t;
@@ -105,6 +127,16 @@ static char *ngx_http_secure_link_sign_set_slot(ngx_conf_t *cf,
     ngx_command_t  *cmd, void *conf, void *value);
 static char *ngx_http_secure_link_sign_public_key(ngx_conf_t *cf,
     ngx_command_t  *cmd, void *conf);
+static void ngx_http_secure_link_sign_remove(
+    ngx_http_secure_link_sign_cache_t *cache,
+    ngx_http_secure_link_sign_node_t *node);
+static void ngx_http_secure_link_sign_cleanup(void *data);
+static void ngx_http_secure_link_sign_expire(
+    ngx_http_secure_link_sign_cache_t *cache, time_t now);
+static char *ngx_http_secure_link_sign_public_key_cache(ngx_conf_t *cf,
+    ngx_command_t *cmd, void *conf);
+static EVP_PKEY *ngx_http_secure_link_sign_fetch(ngx_http_request_t *r,
+    ngx_http_secure_link_sign_cache_t *cache, ngx_str_t *value, char **err);
 static char *ngx_http_secure_link_sign_algorithm(ngx_conf_t *cf,
     ngx_command_t  *cmd, void *conf);
 static EVP_PKEY *ngx_http_secure_link_sign_read_key(ngx_pool_t *pool,
@@ -184,6 +216,18 @@ static ngx_command_t  ngx_http_secure_link_sign_commands[] = {
       ngx_http_secure_link_sign_public_key,
       NGX_HTTP_LOC_CONF_OFFSET,
       offsetof(ngx_http_secure_link_sign_conf_t, public_key),
+      NULL },
+
+    { ngx_string("secure_link_sign_public_key_cache"),
+      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF
+#if (NGX_EXPR)
+                        |NGX_HTTP_MAIN_WHEN_CONF|NGX_HTTP_SRV_WHEN_CONF
+                        |NGX_HTTP_LOC_WHEN_CONF
+#endif
+                        |NGX_CONF_1MORE,
+      ngx_http_secure_link_sign_public_key_cache,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      offsetof(ngx_http_secure_link_sign_conf_t, cache),
       NULL },
 
     { ngx_string("secure_link_sign_algorithm"),
@@ -283,11 +327,12 @@ ngx_http_secure_link_sign_variable(ngx_http_request_t *r,
     ngx_str_t                                value, message;
     ngx_flag_t                               enable;
     ngx_http_complex_value_t                *message_conf;
-    ngx_http_secure_link_sign_conf_t        *conf;
-    ngx_http_secure_link_sign_time_conf_t   *time_conf;
-    ngx_http_secure_link_sign_token_conf_t  *token_conf;
     ngx_http_secure_link_sign_key_t         *key;
+    ngx_http_secure_link_sign_conf_t        *conf;
+    ngx_http_secure_link_sign_cache_t       *cache;
+    ngx_http_secure_link_sign_time_conf_t   *time_conf;
     ngx_http_secure_link_sign_algorithm_t   *algorithm;
+    ngx_http_secure_link_sign_token_conf_t  *token_conf;
 
     conf = ngx_http_get_module_loc_conf(r, ngx_http_secure_link_sign_module);
 
@@ -336,9 +381,13 @@ ngx_http_secure_link_sign_variable(ngx_http_request_t *r,
         /* The compiled value includes the terminating null character. */
         value.len--;
 
-        pkey = ngx_http_secure_link_sign_read_key(r->pool,
-                                  (ngx_str_t *) &ngx_cycle->conf_prefix,
-                                  &value, &err);
+#if (NGX_EXPR)
+        cache = ngx_http_get_expr_ptr_value(r, conf->cache);
+#else
+        cache = conf->cache;
+#endif
+
+        pkey = ngx_http_secure_link_sign_fetch(r, cache, &value, &err);
         if (pkey == NULL) {
             ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                           "secure link sign: %s", err);
@@ -525,6 +574,8 @@ ngx_http_secure_link_sign_create_conf(ngx_conf_t *cf)
         return NULL;
     }
 
+    conf->cache = NGX_CONF_UNSET_PTR;
+
 #if (NGX_EXPR)
     conf->enable = NGX_CONF_UNSET_PTR;
     conf->time = NGX_CONF_UNSET_PTR;
@@ -564,6 +615,8 @@ ngx_http_secure_link_sign_merge_conf(ngx_conf_t *cf, void *parent, void *child)
         || ngx_conf_merge_expr_ptr_value(cf, &conf->public_key,
                                          prev->public_key, NULL)
            != NGX_OK
+        || ngx_conf_merge_expr_ptr_value(cf, &conf->cache, prev->cache, NULL)
+           != NGX_OK
         || ngx_conf_merge_expr_ptr_value(cf, &conf->algorithm, prev->algorithm,
                                        &ngx_http_secure_link_sign_algorithms[0])
            != NGX_OK)
@@ -576,6 +629,7 @@ ngx_http_secure_link_sign_merge_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_ptr_value(conf->token, prev->token, NULL);
     ngx_conf_merge_ptr_value(conf->message, prev->message, NULL);
     ngx_conf_merge_ptr_value(conf->public_key, prev->public_key, NULL);
+    ngx_conf_merge_ptr_value(conf->cache, prev->cache, NULL);
     ngx_conf_merge_ptr_value(conf->algorithm, prev->algorithm,
                             &ngx_http_secure_link_sign_algorithms[0]);
 #endif
@@ -1061,7 +1115,7 @@ ngx_http_secure_link_sign_set_slot(ngx_conf_t *cf, ngx_command_t *cmd,
 
     slot = (void **) ((u_char *) conf + cmd->offset);
 
-    if (*slot != NULL && *slot != NGX_CONF_UNSET_PTR) {
+    if (*slot != NGX_CONF_UNSET_PTR) {
         return "is duplicate";
     }
 
@@ -1069,6 +1123,242 @@ ngx_http_secure_link_sign_set_slot(ngx_conf_t *cf, ngx_command_t *cmd,
 #endif
 
     return NGX_CONF_OK;
+}
+
+
+static void
+ngx_http_secure_link_sign_remove(ngx_http_secure_link_sign_cache_t *cache,
+    ngx_http_secure_link_sign_node_t *node)
+{
+    ngx_queue_remove(&node->queue);
+    ngx_rbtree_delete(&cache->rbtree, &node->id.node);
+    cache->current--;
+
+    EVP_PKEY_free(node->pkey);
+    ngx_free(node);
+}
+
+
+static void
+ngx_http_secure_link_sign_cleanup(void *data)
+{
+    ngx_queue_t                        *q;
+    ngx_http_secure_link_sign_node_t   *node;
+    ngx_http_secure_link_sign_cache_t  *cache;
+
+    cache = data;
+
+    while (!ngx_queue_empty(&cache->expire_queue)) {
+        q = ngx_queue_last(&cache->expire_queue);
+        node = ngx_queue_data(q, ngx_http_secure_link_sign_node_t, queue);
+
+        ngx_http_secure_link_sign_remove(cache, node);
+    }
+}
+
+
+static void
+ngx_http_secure_link_sign_expire(ngx_http_secure_link_sign_cache_t *cache,
+    time_t now)
+{
+    ngx_uint_t                         i;
+    ngx_queue_t                       *q;
+    ngx_http_secure_link_sign_node_t  *node;
+
+    for (i = 0; i < 3; i++) {
+        if (ngx_queue_empty(&cache->expire_queue)) {
+            return;
+        }
+
+        q = ngx_queue_last(&cache->expire_queue);
+        node = ngx_queue_data(q, ngx_http_secure_link_sign_node_t, queue);
+
+        if (cache->current < cache->max
+            && now - node->accessed <= cache->inactive)
+        {
+            return;
+        }
+
+        ngx_http_secure_link_sign_remove(cache, node);
+    }
+}
+
+
+static EVP_PKEY *
+ngx_http_secure_link_sign_fetch(ngx_http_request_t *r,
+    ngx_http_secure_link_sign_cache_t *cache, ngx_str_t *value, char **err)
+{
+    time_t                             now;
+    uint32_t                           hash;
+    EVP_PKEY                          *pkey;
+    ngx_str_t                         *prefix;
+    ngx_http_secure_link_sign_node_t  *node;
+
+    prefix = (ngx_str_t *) &ngx_cycle->conf_prefix;
+
+    if (cache == NULL || value->len == 0 || value->len > INT_MAX) {
+        return ngx_http_secure_link_sign_read_key(r->pool, prefix, value, err);
+    }
+
+    now = ngx_time();
+    hash = ngx_murmur_hash2(value->data, value->len);
+
+    node = (ngx_http_secure_link_sign_node_t *)
+               ngx_str_rbtree_lookup(&cache->rbtree, value, hash);
+
+    if (node != NULL) {
+        if (now - node->accessed <= cache->inactive
+            && (now - node->created <= cache->valid
+                || (value->len > 5
+                    && ngx_strncmp(value->data, "data:", 5) == 0)))
+        {
+            if (EVP_PKEY_up_ref(node->pkey) != 1) {
+                *err = "could not reference cached public key";
+                ERR_clear_error();
+                return NULL;
+            }
+
+            ngx_queue_remove(&node->queue);
+            ngx_queue_insert_head(&cache->expire_queue, &node->queue);
+            node->accessed = now;
+
+            return node->pkey;
+        }
+
+        ngx_http_secure_link_sign_remove(cache, node);
+    }
+
+    pkey = ngx_http_secure_link_sign_read_key(r->pool, prefix, value, err);
+    if (pkey == NULL) {
+        return NULL;
+    }
+
+    node = ngx_alloc(sizeof(ngx_http_secure_link_sign_node_t) + value->len,
+                     r->connection->log);
+    if (node == NULL) {
+        return pkey;
+    }
+
+    /* Keep one reference for the cache and one for the caller. */
+
+    if (EVP_PKEY_up_ref(pkey) != 1) {
+        ngx_free(node);
+        ERR_clear_error();
+        return pkey;
+    }
+
+    node->id.node.key = hash;
+    node->id.str.len = value->len;
+    node->id.str.data = (u_char *) (node + 1);
+    ngx_memcpy(node->id.str.data, value->data, value->len);
+
+    node->pkey = pkey;
+    node->created = now;
+    node->accessed = now;
+
+    ngx_http_secure_link_sign_expire(cache, now);
+
+    ngx_rbtree_insert(&cache->rbtree, &node->id.node);
+    ngx_queue_insert_head(&cache->expire_queue, &node->queue);
+    cache->current++;
+
+    return pkey;
+}
+
+
+static char *
+ngx_http_secure_link_sign_public_key_cache(ngx_conf_t *cf, ngx_command_t *cmd,
+    void *conf)
+{
+    time_t                              inactive, valid;
+    ngx_int_t                           max;
+    ngx_str_t                          *value, s;
+    ngx_uint_t                          i;
+    ngx_pool_cleanup_t                 *cln;
+    ngx_http_secure_link_sign_cache_t  *cache;
+
+    value = cf->args->elts;
+
+    if (cf->args->nelts == 2 && ngx_strcmp(value[1].data, "off") == 0) {
+        return ngx_http_secure_link_sign_set_slot(cf, cmd, conf, NULL);
+    }
+
+    max = 0;
+    inactive = NGX_CONF_UNSET;
+    valid = NGX_CONF_UNSET;
+
+    for (i = 1; i < cf->args->nelts; i++) {
+        if (max == 0 && ngx_strncmp(value[i].data, "max=", 4) == 0) {
+            max = ngx_atoi(value[i].data + 4, value[i].len - 4);
+            if (max <= 0) {
+                goto failed;
+            }
+
+            continue;
+        }
+
+        if (inactive == NGX_CONF_UNSET
+            && ngx_strncmp(value[i].data, "inactive=", 9) == 0)
+        {
+            s.len = value[i].len - 9;
+            s.data = value[i].data + 9;
+
+            inactive = ngx_parse_time(&s, 1);
+            if (inactive == (time_t) NGX_ERROR) {
+                goto failed;
+            }
+
+            continue;
+        }
+
+        if (valid == NGX_CONF_UNSET
+            && ngx_strncmp(value[i].data, "valid=", 6) == 0)
+        {
+            s.len = value[i].len - 6;
+            s.data = value[i].data + 6;
+
+            valid = ngx_parse_time(&s, 1);
+            if (valid == (time_t) NGX_ERROR) {
+                goto failed;
+            }
+
+            continue;
+        }
+
+    failed:
+
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "invalid parameter \"%V\"", &value[i]);
+        return NGX_CONF_ERROR;
+    }
+
+    if (max == 0) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "\"secure_link_sign_public_key_cache\" "
+                           "must have the \"max\" parameter");
+        return NGX_CONF_ERROR;
+    }
+
+    cln = ngx_pool_cleanup_add(cf->pool,
+                               sizeof(ngx_http_secure_link_sign_cache_t));
+    if (cln == NULL) {
+        return NGX_CONF_ERROR;
+    }
+
+    cache = cln->data;
+
+    ngx_rbtree_init(&cache->rbtree, &cache->sentinel,
+                    ngx_str_rbtree_insert_value);
+    ngx_queue_init(&cache->expire_queue);
+
+    cache->current = 0;
+    cache->max = max;
+    cache->inactive = (inactive == NGX_CONF_UNSET) ? 10 : inactive;
+    cache->valid = (valid == NGX_CONF_UNSET) ? 60 : valid;
+
+    cln->handler = ngx_http_secure_link_sign_cleanup;
+
+    return ngx_http_secure_link_sign_set_slot(cf, cmd, conf, cache);
 }
 
 
